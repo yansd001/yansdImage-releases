@@ -1,0 +1,112 @@
+name: Publish signed Android APK
+
+on:
+  push:
+    branches: ['delivery-*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: latest-apk
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'yansd001/yansdImage-releases' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify signing certificate, package, version and build number
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^delivery-([1-9][0-9]{0,9})-([1-9][0-9]*)$ ]]
+          number=${BASH_REMATCH[1]}
+          (( number <= 2099999996 ))
+          apk=YansdImage-latest.apk
+          [[ -f "$apk" && ! -L "$apk" ]]
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$sdk/apksigner" || ! -x "$sdk/aapt" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0'
+          fi
+          certs=$("$sdk/apksigner" verify --print-certs "$apk")
+          grep -Fx 'Signer #1 certificate SHA-256 digest: a2bf87d045424e1c136669f6f69f234b89e1cc73c80e8d1f2d64b61e31c8daf3' <<< "$certs"
+          info=$("$sdk/aapt" dump badging "$apk")
+          grep -F "package: name='com.yansd.image' versionCode='$((4 + number))' versionName='latest'" <<< "$info"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+      - name: Publish or update the single latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_NUMBER: ${{ steps.verify.outputs.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          api="repos/$repo"
+          apk=YansdImage-latest.apk
+          number="$BUILD_NUMBER"
+          main=$(gh api "$api/git/ref/heads/main" --jq '.object.sha')
+          label="$apk (build $number)"
+          digest=$(sha256sum "$apk" | cut -d' ' -f1)
+          notes=$(printf '烟神殿生图 · Android 8.0+\n\n构建 #%s · [下载 APK](https://github.com/%s/releases/download/latest/%s)\n\nSHA-256 `%s`' "$number" "$repo" "$apk" "$digest")
+          # Include drafts so an interrupted first upload can be resumed safely.
+          release=$(gh api "$api/releases?per_page=100" --jq '.[] | select(.tag_name == "latest")')
+          if [[ -z "$release" ]]; then
+            release=$(gh api -X POST "$api/releases" -f tag_name=latest -f name=latest \
+              -f target_commitish="$main" -F draft=true)
+          fi
+          id=$(jq -er '.id' <<< "$release")
+          current=$(jq -r --arg file "$apk" '.assets[] | select(.name == $file) | .id' <<< "$release")
+          if [[ -n "$current" ]]; then
+            old=$(jq -er --arg file "$apk" '.assets[] | select(.name == $file) | .label | capture("build (?<n>[0-9]+)").n' <<< "$release")
+            if (( old > number )); then
+              echo "A newer build is already live."
+              exit 0
+            fi
+          fi
+          # Upload first. A slow or failed transfer must leave the last APK usable.
+          staged="candidate-$number-$GITHUB_RUN_ID.apk"
+          upload=$(curl --fail-with-body --silent --show-error -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Content-Type: application/vnd.android.package-archive' --data-binary "@$apk" \
+            "https://uploads.github.com/$api/releases/$id/assets?name=$staged")
+          asset=$(jq -er --arg sha "sha256:$digest" '. | select(.state == "uploaded" and .digest == $sha) | .id' <<< "$upload")
+          rename_asset() {
+            gh api -X PATCH "$api/releases/assets/$1" -f name="$2" -f label="$3" --silent
+          }
+          if [[ -n "$current" ]]; then
+            rename_asset "$current" "previous-$current.apk" "$apk (build $old)"
+          fi
+          if ! rename_asset "$asset" "$apk" "$label"; then
+            if [[ -n "$current" ]]; then rename_asset "$current" "$apk" "$apk (build $old)"; fi
+            exit 1
+          fi
+          if [[ $(jq -r '.draft' <<< "$release") == false ]]; then
+            gh api -X PATCH "$api/git/refs/tags/latest" -f sha="$main" -F force=true --silent
+          fi
+          gh api -X PATCH "$api/releases/$id" -f name=latest -f body="$notes" \
+            -f target_commitish="$main" -F draft=false -F prerelease=false -f make_latest=true --silent
+          gh api "$api/releases/$id/assets" --jq '.[] | select(.name | test("^(previous-[0-9]+|candidate-[0-9]+-[0-9]+)\\.apk$")) | .id' |
+            while read -r stale; do
+              gh api -X DELETE "$api/releases/assets/$stale" --silent
+            done
+          gh api "$api/releases/tags/latest" | jq -e --arg apk "$apk" --arg label "$label" \
+            --arg url "https://github.com/$repo/releases/download/latest/$apk" \
+            '.assets[] | select(.name==$apk and .label==$label and .browser_download_url==$url and .state=="uploaded") | .browser_download_url'
+      - name: Remove temporary APK branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^delivery-[1-9][0-9]*-[1-9][0-9]*$ ]]
+          api="repos/$GITHUB_REPOSITORY"
+          tip=$(gh api "$api/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')
+          if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            gh api -X DELETE "$api/git/refs/heads/$GITHUB_REF_NAME" --silent
+          fi
